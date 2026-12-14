@@ -84,7 +84,7 @@ sealed class ReportingFeature : Feature
 
         SetUpServiceControlReporting(context, reportingOptions, endpointName, metrics);
 
-        context.Settings.AddStartupDiagnosticsSection("Manifest-MonitoringQueue", reportingOptions.ServiceControlMetricsAddress);
+        context.Settings.AddStartupDiagnosticsSection("Manifest-MonitoringQueue", reportingOptions.ServiceControlMetricsAddress, ReportingSerializationContext.Default.String);
     }
 
     static Tuple<RingBuffer, TaggedLongValueWriterV1> SetupQueueLengthReporting(FeatureConfigurationContext context)
