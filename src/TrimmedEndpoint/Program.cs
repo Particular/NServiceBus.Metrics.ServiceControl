@@ -37,6 +37,7 @@ configuration.AddMessageType<UnobtrusiveCommand>();
 configuration.Conventions().DefiningCommandsAs(type =>
     type == typeof(UnobtrusiveCommand) ||
     (type != typeof(ICommand) && typeof(ICommand).IsAssignableFrom(type)));
+configuration.EnableMetrics().SendMetricDataToServiceControl("particular.monitoring", TimeSpan.FromSeconds(1));
 configuration.EnableFeature<TrimmedScenarioFeature>();
 configuration.EnableInstallers();
 configuration.AddHandler<MyHandler>();
