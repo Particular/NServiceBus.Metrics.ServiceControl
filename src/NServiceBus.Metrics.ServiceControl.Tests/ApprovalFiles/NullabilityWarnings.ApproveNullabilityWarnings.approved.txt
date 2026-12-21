@@ -1,0 +1,26 @@
+The following nullable warnings are present in NServiceBus.Metrics.ServiceControl.csproj.
+Changes that make this list longer should not be approved.
+-----
+
+src/NServiceBus.Metrics.ServiceControl/LongValueWriterV1.cs
+  CS8604: Possible null reference argument for parameter 'array' in 'void Array.Sort<Entry>(Entry[] array, int index, int length, IComparer<Entry>? comparer)'.
+
+src/NServiceBus.Metrics.ServiceControl/MetricsOptionsExtensions.cs
+  CS8625: Cannot convert null literal to non-nullable reference type.
+
+src/NServiceBus.Metrics.ServiceControl/OccurrenceWriterV1.cs
+  CS8604: Possible null reference argument for parameter 'array' in 'void Array.Sort<Entry>(Entry[] array, int index, int length, IComparer<Entry>? comparer)'.
+
+src/NServiceBus.Metrics.ServiceControl/RawDataReporter.cs
+  CS8604: Possible null reference argument for parameter 'outputWriter' in 'void WriteOutput.Invoke(ArraySegment<Entry> entries, BinaryWriter outputWriter)'.
+  CS8618: Non-nullable field 'reporter' must contain a non-null value when exiting constructor. Consider adding the 'required' modifier or declaring the field as nullable.
+
+src/NServiceBus.Metrics.ServiceControl/ReportingFeature.cs
+  CS8618: Non-nullable field 'task' must contain a non-null value when exiting constructor. Consider adding the 'required' modifier or declaring the field as nullable.
+
+src/NServiceBus.Metrics.ServiceControl/ReportingOptions.cs
+  CS8618: Non-nullable field 'EndpointInstanceIdOverride' must contain a non-null value when exiting constructor. Consider adding the 'required' modifier or declaring the field as nullable.
+  CS8618: Non-nullable field 'ServiceControlMetricsAddress' must contain a non-null value when exiting constructor. Consider adding the 'required' modifier or declaring the field as nullable.
+
+src/NServiceBus.Metrics.ServiceControl/TaggedLongValueWriterV1.cs
+  CS8604: Possible null reference argument for parameter 'array' in 'void Array.Sort<Entry>(Entry[] array, int index, int length, IComparer<Entry>? comparer)'.
