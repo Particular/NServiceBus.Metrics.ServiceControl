@@ -8,6 +8,8 @@ using NServiceBus.Pipeline;
 
 using NServiceBus.Configuration.AdvancedExtensibility;
 
+using var temporaryStorage = new TemporaryStorage();
+
 var configuration = new EndpointConfiguration("TrimmedEndpoint");
 string? startupDiagnostics = null;
 configuration.CustomDiagnosticsWriter((diagnostics, _) =>
@@ -20,9 +22,9 @@ configuration.UseSerialization<SystemJsonSerializer>().Options(new JsonSerialize
 {
     TypeInfoResolver = TrimmedEndpointJsonContext.Default
 });
-var storageDirectory = Path.Combine(Path.GetTempPath(), "nservicebus-learning-trimmed");
+var storageDirectory = Path.Combine(temporaryStorage.Path, "transport");
 configuration.UseTransport<LearningTransport>().StorageDirectory(storageDirectory);
-configuration.UsePersistence<LearningPersistence>();
+configuration.UsePersistence<LearningPersistence>().SagaStorageDirectory(Path.Combine(temporaryStorage.Path, "sagas"));
 // The learning saga persister serializes saga data with System.Text.Json; provide source-generated metadata for AOT.
 configuration.GetSettings().Set("LearningSagaPersistence.SerializerOptions", new JsonSerializerOptions
 {
@@ -38,8 +40,7 @@ configuration.AddMessageType<UnobtrusiveCommand>();
 configuration.Conventions().DefiningCommandsAs(type =>
     type == typeof(UnobtrusiveCommand) ||
     (type != typeof(ICommand) && typeof(ICommand).IsAssignableFrom(type)));
-// A queue per run keeps reports from earlier or concurrent runs out of the verification.
-var monitoringQueue = $"particular.monitoring-{Guid.NewGuid():N}";
+const string monitoringQueue = "particular.monitoring";
 const string metricsInstanceId = "trimmed-instance";
 var metricsTimeToBeReceived = TimeSpan.FromMinutes(5);
 var metrics = configuration.EnableMetrics();
@@ -55,56 +56,53 @@ configuration.RegisterMessageMutator(new ReplacesOutgoingMessage());
 configuration.AddSaga<OrderSaga>();
 
 var endpoint = await Endpoint.Start(configuration);
-IMessageSession session = endpoint;
-
-// Generated handler path.
-await session.SendLocal<MyCommand>(new MyCommand { SomeValue = "hello" });
-await WaitFor(() => MyHandler.Invoked);
-
-// The immediate retry raises the Retries signal that the component reports.
-await session.SendLocal<FailsOnceCommand>(new FailsOnceCommand());
-await WaitFor(() => FailsOnceHandler.Succeeded);
-
-// Saga start + timeout path.
-await session.SendLocal<StartOrderCommand>(new StartOrderCommand { OrderId = "order-1" });
-await WaitFor(() => OrderSaga.Started && OrderSaga.TimedOut);
-
-// Saga handle path (correlated via OrderId).
-await session.SendLocal<HandleOrderCommand>(new HandleOrderCommand { OrderId = "order-1" });
-await WaitFor(() => OrderSaga.Handled);
-
-// Outgoing-only AddMessageType path: routing to a non-existent queue exercises metadata + serialization only.
-await session.Send<OutgoingCommand>("NonExistentQueue", new OutgoingCommand { SomeValue = "outgoing" });
-
-// Unobtrusive message type: AddMessageType was called before the convention was configured, proving that
-// generated registration is evaluated against the finalized conventions in trimmed and AOT deployments.
-await session.Send<UnobtrusiveCommand>("NonExistentQueue", new UnobtrusiveCommand { SomeValue = "unobtrusive" });
-
-// The endpoint runs with assembly scanning disabled in a trimmed/AOT application, so strict registered-only
-// message metadata mode must be active: sending an unregistered message type has to fail with an actionable
-// error instead of being registered on demand.
 var strictModeVerified = false;
 try
 {
-    await session.SendLocal<UnregisteredMessage>(new UnregisteredMessage());
-}
-catch (Exception ex)
-{
-    strictModeVerified = ContainsStrictModeMessage(ex);
-}
+    IMessageSession session = endpoint;
 
-await endpoint.Stop();
+    // Generated handler path.
+    await session.SendLocal<MyCommand>(new MyCommand { SomeValue = "hello" });
+    await WaitFor(() => MyHandler.Invoked);
+
+    // The immediate retry raises the Retries signal that the component reports.
+    await session.SendLocal<FailsOnceCommand>(new FailsOnceCommand());
+    await WaitFor(() => FailsOnceHandler.Succeeded);
+
+    // Saga start + timeout path.
+    await session.SendLocal<StartOrderCommand>(new StartOrderCommand { OrderId = "order-1" });
+    await WaitFor(() => OrderSaga.Started && OrderSaga.TimedOut);
+
+    // Saga handle path (correlated via OrderId).
+    await session.SendLocal<HandleOrderCommand>(new HandleOrderCommand { OrderId = "order-1" });
+    await WaitFor(() => OrderSaga.Handled);
+
+    // Outgoing-only AddMessageType path: routing to a non-existent queue exercises metadata + serialization only.
+    await session.Send<OutgoingCommand>("NonExistentQueue", new OutgoingCommand { SomeValue = "outgoing" });
+
+    // Unobtrusive message type: AddMessageType was called before the convention was configured, proving that
+    // generated registration is evaluated against the finalized conventions in trimmed and AOT deployments.
+    await session.Send<UnobtrusiveCommand>("NonExistentQueue", new UnobtrusiveCommand { SomeValue = "unobtrusive" });
+
+    // The endpoint runs with assembly scanning disabled in a trimmed/AOT application, so strict registered-only
+    // message metadata mode must be active: sending an unregistered message type has to fail with an actionable
+    // error instead of being registered on demand.
+    try
+    {
+        await session.SendLocal<UnregisteredMessage>(new UnregisteredMessage());
+    }
+    catch (Exception ex)
+    {
+        strictModeVerified = ContainsStrictModeMessage(ex);
+    }
+}
+finally
+{
+    await endpoint.Stop();
+}
 
 var monitoringQueuePath = Path.Combine(storageDirectory, monitoringQueue);
 var metricsReportingError = VerifyMetricsReports(monitoringQueuePath, metricsInstanceId, metricsTimeToBeReceived);
-try
-{
-    Directory.Delete(monitoringQueuePath, recursive: true);
-}
-catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-{
-    Console.Error.WriteLine($"Failed to delete {monitoringQueuePath}: {ex.Message}");
-}
 
 var startupDiagnosticsVerified = false;
 if (startupDiagnostics is not null)
