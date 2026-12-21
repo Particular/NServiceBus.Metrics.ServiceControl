@@ -1,3 +1,4 @@
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using NServiceBus.Features;
@@ -37,10 +38,17 @@ configuration.AddMessageType<UnobtrusiveCommand>();
 configuration.Conventions().DefiningCommandsAs(type =>
     type == typeof(UnobtrusiveCommand) ||
     (type != typeof(ICommand) && typeof(ICommand).IsAssignableFrom(type)));
-configuration.EnableMetrics().SendMetricDataToServiceControl("particular.monitoring", TimeSpan.FromSeconds(1));
+// A queue per run keeps reports from earlier or concurrent runs out of the verification.
+var monitoringQueue = $"particular.monitoring-{Guid.NewGuid():N}";
+const string metricsInstanceId = "trimmed-instance";
+var metricsTimeToBeReceived = TimeSpan.FromMinutes(5);
+var metrics = configuration.EnableMetrics();
+metrics.SendMetricDataToServiceControl(monitoringQueue, TimeSpan.FromSeconds(1), metricsInstanceId);
+metrics.SetServiceControlMetricsMessageTTBR(metricsTimeToBeReceived);
 configuration.EnableFeature<TrimmedScenarioFeature>();
 configuration.EnableInstallers();
 configuration.AddHandler<MyHandler>();
+configuration.AddHandler<FailsOnceHandler>();
 // Exercise the typed replacement APIs so their trimming-sensitive, annotated paths are covered.
 configuration.RegisterMessageMutator(new ReplacesIncomingMessageInstance());
 configuration.RegisterMessageMutator(new ReplacesOutgoingMessage());
@@ -52,6 +60,10 @@ IMessageSession session = endpoint;
 // Generated handler path.
 await session.SendLocal<MyCommand>(new MyCommand { SomeValue = "hello" });
 await WaitFor(() => MyHandler.Invoked);
+
+// The immediate retry raises the Retries signal that the component reports.
+await session.SendLocal<FailsOnceCommand>(new FailsOnceCommand());
+await WaitFor(() => FailsOnceHandler.Succeeded);
 
 // Saga start + timeout path.
 await session.SendLocal<StartOrderCommand>(new StartOrderCommand { OrderId = "order-1" });
@@ -83,6 +95,17 @@ catch (Exception ex)
 
 await endpoint.Stop();
 
+var monitoringQueuePath = Path.Combine(storageDirectory, monitoringQueue);
+var metricsReportingError = VerifyMetricsReports(monitoringQueuePath, metricsInstanceId, metricsTimeToBeReceived);
+try
+{
+    Directory.Delete(monitoringQueuePath, recursive: true);
+}
+catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+{
+    Console.Error.WriteLine($"Failed to delete {monitoringQueuePath}: {ex.Message}");
+}
+
 var startupDiagnosticsVerified = false;
 if (startupDiagnostics is not null)
 {
@@ -93,7 +116,9 @@ if (startupDiagnostics is not null)
                                  root.TryGetProperty("Messages", out _) &&
                                  root.TryGetProperty(TrimmedScenarioFeature.DiagnosticsSectionName, out var featureDiagnostics) &&
                                  featureDiagnostics.TryGetProperty("FeatureConfigured", out var featureConfigured) &&
-                                 featureConfigured.GetBoolean();
+                                 featureConfigured.GetBoolean() &&
+                                 root.TryGetProperty("Manifest-MonitoringQueue", out var monitoringQueueDiagnostics) &&
+                                 monitoringQueueDiagnostics.GetString() == monitoringQueue;
 }
 
 if (!MyHandler.Invoked)
@@ -116,7 +141,7 @@ if (!strictModeVerified)
 
 if (!startupDiagnosticsVerified)
 {
-    Console.Error.WriteLine("Startup diagnostics did not contain the expected Core and custom feature sections.");
+    Console.Error.WriteLine("Startup diagnostics did not contain the expected Core, custom feature, and monitoring queue sections.");
     return 4;
 }
 
@@ -132,8 +157,65 @@ if (!ReplacesIncomingMessageInstance.Replaced || !MyHandler.ReceivedReplacedInst
     return 6;
 }
 
+if (metricsReportingError is not null || MyHandler.MetricInstanceId != metricsInstanceId)
+{
+    Console.Error.WriteLine($"MetricsReportingError={metricsReportingError} HandlerMetricInstanceId={MyHandler.MetricInstanceId}");
+    return 7;
+}
+
+Console.WriteLine("METRICS-REPORTING-SUCCESS");
+
 Console.WriteLine("TRIM-VALIDATION-SUCCESS");
 return 0;
+
+// Reads the reports from the learning transport queue, which stores headers as JSON next to a .bodies folder.
+static string? VerifyMetricsReports(string queuePath, string instanceId, TimeSpan timeToBeReceived)
+{
+    if (!Directory.Exists(queuePath))
+    {
+        return $"No reports were sent to {queuePath}.";
+    }
+
+    var metadataReported = false;
+    var reportedMetricTypes = new HashSet<string>();
+    foreach (var metadataPath in Directory.EnumerateFiles(queuePath, "*.metadata.txt"))
+    {
+        using var headersDocument = JsonDocument.Parse(File.ReadAllText(metadataPath));
+        var headers = headersDocument.RootElement;
+        if (headers.GetProperty("NServiceBus.Metric.InstanceId").GetString() != instanceId ||
+            headers.GetProperty("NServiceBus.Transport.Learning.TimeToBeReceived").GetString() != timeToBeReceived.ToString())
+        {
+            return $"Unexpected instance ID or TTBR headers in {metadataPath}.";
+        }
+
+        var messageId = Path.GetFileName(metadataPath)[..^".metadata.txt".Length];
+        var body = File.ReadAllBytes(Path.Combine(queuePath, ".bodies", messageId + ".body.txt"));
+
+        if (headers.TryGetProperty(Headers.EnclosedMessageTypes, out var enclosedMessageTypes) &&
+            enclosedMessageTypes.GetString() == "NServiceBus.Metrics.EndpointMetadataReport")
+        {
+            using var metadataDocument = JsonDocument.Parse(body);
+            metadataReported |= metadataDocument.RootElement.GetProperty("LocalAddress").GetString() == "TrimmedEndpoint";
+        }
+        else if (headers.TryGetProperty("NServiceBus.Metric.Type", out var metricType))
+        {
+            // Each value is tagged with its message type, which the body stores as a UTF-8 string.
+            var bodyText = Encoding.UTF8.GetString(body);
+            if (bodyText.Contains(nameof(MyCommand)) || bodyText.Contains(nameof(FailsOnceCommand)))
+            {
+                reportedMetricTypes.Add(metricType.GetString()!);
+            }
+        }
+    }
+
+    string[] expectedMetricTypes = ["ProcessingTime", "CriticalTime", "Retries"];
+    if (!metadataReported || !expectedMetricTypes.All(reportedMetricTypes.Contains))
+    {
+        return $"MetadataReported={metadataReported} ReportedMetricTypes={string.Join(",", reportedMetricTypes)}";
+    }
+
+    return null;
+}
 
 static async Task WaitFor(Func<bool> condition, int iterations = 150)
 {
@@ -161,11 +243,31 @@ public class MyHandler : IHandleMessages<MyCommand>
 {
     public static bool Invoked;
     public static bool ReceivedReplacedInstance;
+    public static string? MetricInstanceId;
 
     public Task Handle(MyCommand message, IMessageHandlerContext context)
     {
         Invoked = true;
         ReceivedReplacedInstance = message.SomeValue == "replaced";
+        MetricInstanceId = context.MessageHeaders.GetValueOrDefault("NServiceBus.Metric.InstanceId");
+        return Task.CompletedTask;
+    }
+}
+
+[Handler]
+public class FailsOnceHandler : IHandleMessages<FailsOnceCommand>
+{
+    public static bool Succeeded;
+    static int attempts;
+
+    public Task Handle(FailsOnceCommand message, IMessageHandlerContext context)
+    {
+        if (Interlocked.Increment(ref attempts) == 1)
+        {
+            throw new InvalidOperationException("Simulated failure that triggers an immediate retry.");
+        }
+
+        Succeeded = true;
         return Task.CompletedTask;
     }
 }
@@ -260,6 +362,8 @@ public class MyCommand : ICommand
     public string SomeValue { get; set; } = string.Empty;
 }
 
+public class FailsOnceCommand : ICommand;
+
 public class OutgoingCommand : ICommand
 {
     public string SomeValue { get; set; } = string.Empty;
@@ -318,6 +422,7 @@ public sealed class TrimmedScenarioDiagnostics
 }
 
 [JsonSerializable(typeof(MyCommand))]
+[JsonSerializable(typeof(FailsOnceCommand))]
 [JsonSerializable(typeof(OutgoingCommand))]
 [JsonSerializable(typeof(UnobtrusiveCommand))]
 [JsonSerializable(typeof(UnregisteredMessage))]
